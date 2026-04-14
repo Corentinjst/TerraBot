@@ -1,0 +1,538 @@
+"""Noeuds du graphe LangGraph pour l'agent TerraBot.
+
+Chaque noeud est une coroutine ``async def node(state: GraphState) -> dict``
+qui retourne uniquement les cles modifiees de l'etat.
+LangGraph merge automatiquement les modifications.
+"""
+
+from __future__ import annotations
+
+import json
+import logging
+import re
+from decimal import Decimal
+from typing import Any
+
+from langchain_anthropic import ChatAnthropic
+from langchain_core.messages import AIMessage, HumanMessage, SystemMessage
+
+from app.agent.models import (
+    ArchitectureRequirements,
+    CloudProvider,
+    GraphState,
+)
+from app.agent.prompts import EXTRACTION_PROMPT, PROPOSAL_PROMPT, SYSTEM_PROMPT
+from app.config import get_settings
+
+logger = logging.getLogger(__name__)
+
+# ---------------------------------------------------------------------------
+# Regex pour parser le bloc <requirements> (identique a conversation.py)
+# ---------------------------------------------------------------------------
+
+REQUIREMENTS_PATTERN = re.compile(
+    r"<requirements>\s*(.*?)\s*</requirements>", re.DOTALL
+)
+
+# ---------------------------------------------------------------------------
+# Mapping services_needed -> queries Infracost par provider
+# ---------------------------------------------------------------------------
+
+SERVICE_MAP: dict[str, dict[str, str]] = {
+    "compute": {
+        "aws": "AmazonEC2",
+        "gcp": "Compute Engine",
+        "azure": "Virtual Machines",
+    },
+    "database": {
+        "aws": "AmazonRDS",
+        "gcp": "Cloud SQL",
+        "azure": "Azure SQL",
+    },
+    "storage": {
+        "aws": "AmazonS3",
+        "gcp": "Cloud Storage",
+        "azure": "Blob Storage",
+    },
+    "cache": {
+        "aws": "AmazonElastiCache",
+        "gcp": "Memorystore",
+        "azure": "Azure Cache",
+    },
+}
+
+# Attributs par defaut pour les queries Infracost (instances types)
+_DEFAULT_ATTRIBUTES: dict[str, dict[str, dict[str, str]]] = {
+    "compute": {
+        "aws": {
+            "instanceType": "t3.medium",
+            "operatingSystem": "Linux",
+            "tenancy": "Shared",
+            "capacitystatus": "Used",
+            "preInstalledSw": "NA",
+        },
+        "gcp": {},
+        "azure": {},
+    },
+    "database": {
+        "aws": {
+            "instanceType": "db.t3.medium",
+            "databaseEngine": "MySQL",
+        },
+        "gcp": {
+            "resourceGroup": "SQLGen2Instances",
+        },
+        "azure": {},
+    },
+    "storage": {"aws": {}, "gcp": {}, "azure": {}},
+    "cache": {"aws": {}, "gcp": {}, "azure": {}},
+}
+
+_PRODUCT_FAMILIES: dict[str, dict[str, str]] = {
+    "compute": {"aws": "Compute Instance"},
+    "database": {"aws": "Database Instance"},
+}
+
+_APOLOGY_MESSAGE = (
+    "Desole, j'ai rencontre un probleme technique. "
+    "Pouvez-vous reformuler votre demande ?"
+)
+
+
+def _get_llm() -> ChatAnthropic:
+    """Retourne une instance ChatAnthropic configuree depuis les settings."""
+    settings = get_settings()
+    return ChatAnthropic(
+        model=settings.claude_model,
+        temperature=settings.claude_temperature,
+        max_tokens=settings.claude_max_tokens,
+        anthropic_api_key=settings.anthropic_api_key.get_secret_value(),
+    )
+
+
+# ---------------------------------------------------------------------------
+# Utilitaires de parsing / merge (extraits de conversation.py)
+# ---------------------------------------------------------------------------
+
+
+def _extract_requirements_block(text: str) -> str | None:
+    """Extrait le JSON du bloc ``<requirements>`` s'il est present."""
+    match = REQUIREMENTS_PATTERN.search(text)
+    return match.group(1).strip() if match else None
+
+
+def _merge_requirements(
+    current: ArchitectureRequirements, new: ArchitectureRequirements
+) -> ArchitectureRequirements:
+    """Fusionne de nouveaux requirements avec les existants.
+
+    Les champs non-vides du nouveau remplacent ceux de l'ancien.
+    """
+    return ArchitectureRequirements(
+        providers=new.providers or current.providers,
+        regions=new.regions or current.regions,
+        budget_usd_month=(
+            new.budget_usd_month
+            if new.budget_usd_month is not None
+            else current.budget_usd_month
+        ),
+        services_needed=new.services_needed or current.services_needed,
+        availability=(
+            new.availability
+            if new.availability is not None
+            else current.availability
+        ),
+        extra_constraints=new.extra_constraints or current.extra_constraints,
+    )
+
+
+def _compute_missing_info(reqs: ArchitectureRequirements) -> list[str]:
+    """Calcule la liste des informations encore manquantes."""
+    missing: list[str] = []
+    if not reqs.providers:
+        missing.append("cloud provider (AWS, GCP, Azure)")
+    if not reqs.regions:
+        missing.append("deployment region")
+    if reqs.budget_usd_month is None and not reqs.services_needed:
+        missing.append("monthly budget or desired services")
+    return missing
+
+
+# ---------------------------------------------------------------------------
+# Noeud 1 : gather_requirements
+# ---------------------------------------------------------------------------
+
+
+async def gather_requirements(state: GraphState) -> dict[str, Any]:
+    """Collecte les besoins utilisateur via un echange conversationnel.
+
+    Appelle Claude avec le SYSTEM_PROMPT, parse le bloc <requirements>,
+    et merge avec les requirements existants.
+    """
+    llm = _get_llm()
+    messages = state["messages"]
+
+    # Construire les messages pour Claude (system + historique)
+    llm_messages = [SystemMessage(content=SYSTEM_PROMPT)] + list(messages)
+
+    try:
+        response = await llm.ainvoke(llm_messages)
+    except Exception:
+        logger.exception("Erreur lors de l'appel Claude dans gather_requirements")
+        return {
+            "error_message": "Erreur de communication avec le LLM.",
+            "current_node": "gather_requirements",
+        }
+
+    raw_text = response.content if isinstance(response.content, str) else str(response.content)
+
+    # --- Extraction des requirements ---
+    requirements = state["requirements"]
+    requirements_json = _extract_requirements_block(raw_text)
+
+    if requirements_json is not None:
+        try:
+            parsed = ArchitectureRequirements.model_validate_json(requirements_json)
+            requirements = _merge_requirements(requirements, parsed)
+            logger.info(
+                "Requirements extraits : is_complete=%s", requirements.is_complete
+            )
+        except Exception:
+            logger.warning(
+                "Echec du parsing JSON du bloc <requirements> : %s",
+                requirements_json,
+            )
+    else:
+        # Fallback : extraction via appel LLM dedie
+        try:
+            history_for_extraction = list(messages)
+            if history_for_extraction:
+                extraction_messages = [
+                    SystemMessage(content=EXTRACTION_PROMPT)
+                ] + history_for_extraction
+                extraction_response = await llm.ainvoke(extraction_messages)
+                raw_extraction = (
+                    extraction_response.content
+                    if isinstance(extraction_response.content, str)
+                    else str(extraction_response.content)
+                )
+                raw_extraction = (
+                    raw_extraction.strip()
+                    .removeprefix("```json")
+                    .removeprefix("```")
+                    .removesuffix("```")
+                    .strip()
+                )
+                parsed = ArchitectureRequirements.model_validate_json(raw_extraction)
+                requirements = _merge_requirements(requirements, parsed)
+        except Exception:
+            logger.debug("Extraction fallback echouee", exc_info=True)
+
+    # Nettoyer la reponse du bloc <requirements>
+    clean_response = REQUIREMENTS_PATTERN.sub("", raw_text).strip()
+
+    return {
+        "messages": [AIMessage(content=clean_response)],
+        "requirements": requirements,
+        "current_node": "gather_requirements",
+    }
+
+
+# ---------------------------------------------------------------------------
+# Noeud 2 : fetch_pricing
+# ---------------------------------------------------------------------------
+
+
+async def fetch_pricing(state: GraphState) -> dict[str, Any]:
+    """Interroge Infracost pour recuperer les prix des services identifies.
+
+    Mappe les services_needed vers des InfracostQuery via SERVICE_MAP,
+    puis appelle le client Infracost pour chaque combinaison service x provider x region.
+    """
+    from app.infracost import get_infracost_client
+    from app.infracost.models import InfracostQuery
+
+    requirements = state["requirements"]
+    client = get_infracost_client()
+
+    pricing_results: list[Any] = []
+
+    try:
+        for service_name in requirements.services_needed:
+            service_key = service_name.lower().strip()
+            service_mapping = SERVICE_MAP.get(service_key)
+
+            if service_mapping is None:
+                logger.warning(
+                    "Service '%s' non trouve dans SERVICE_MAP, ignore.", service_name
+                )
+                continue
+
+            for provider in requirements.providers:
+                provider_str = provider.value
+                infracost_service = service_mapping.get(provider_str)
+                if infracost_service is None:
+                    continue
+
+                # Attributs par defaut pour ce type de service + provider
+                attrs = (
+                    _DEFAULT_ATTRIBUTES
+                    .get(service_key, {})
+                    .get(provider_str, {})
+                )
+                product_family = (
+                    _PRODUCT_FAMILIES
+                    .get(service_key, {})
+                    .get(provider_str, "")
+                )
+
+                for region in requirements.regions:
+                    query = InfracostQuery(
+                        provider=provider_str,
+                        service=infracost_service,
+                        region=region,
+                        product_family=product_family,
+                        attribute_filters=attrs,
+                        description=f"{infracost_service} ({region})",
+                    )
+                    try:
+                        pricing = await client.get_service_pricing(query)
+                        pricing_results.append(pricing)
+                        logger.info(
+                            "Pricing obtenu : %s %s = %s/mo",
+                            pricing.service_name,
+                            pricing.region,
+                            pricing.monthly_cost,
+                        )
+                    except Exception as exc:
+                        logger.warning(
+                            "Echec pricing pour %s/%s/%s : %s",
+                            provider_str,
+                            infracost_service,
+                            region,
+                            exc,
+                        )
+
+        # Essayer de trouver des alternatives moins cheres si plusieurs regions
+        if len(requirements.regions) > 1:
+            # Les comparaisons de region sont deja couvertes ci-dessus
+            pass
+
+    except Exception as exc:
+        logger.exception("Erreur globale dans fetch_pricing")
+        return {
+            "error_message": f"Erreur lors de la recuperation des prix : {exc}",
+            "current_node": "fetch_pricing",
+        }
+    finally:
+        await client.close()
+
+    if not pricing_results:
+        return {
+            "error_message": "Aucun prix n'a pu etre recupere pour les services demandes.",
+            "current_node": "fetch_pricing",
+        }
+
+    return {
+        "pricing_data": pricing_results,
+        "current_node": "fetch_pricing",
+    }
+
+
+# ---------------------------------------------------------------------------
+# Noeud 3 : propose_architecture
+# ---------------------------------------------------------------------------
+
+
+async def propose_architecture(state: GraphState) -> dict[str, Any]:
+    """Genere une proposition d'architecture basee sur les requirements et le pricing.
+
+    Appelle Claude avec PROPOSAL_PROMPT injecte des donnees de pricing,
+    et construit une reponse structuree pour l'utilisateur.
+    """
+    llm = _get_llm()
+    requirements = state["requirements"]
+    pricing_data = state.get("pricing_data", [])
+
+    # Formater les donnees de pricing pour le prompt
+    pricing_text_parts: list[str] = []
+    total_cost = Decimal("0")
+    for p in pricing_data:
+        cost = p.monthly_cost if hasattr(p, "monthly_cost") else Decimal("0")
+        total_cost += cost
+        pricing_text_parts.append(
+            f"- {p.service_name} ({p.region}) : ${cost}/mois"
+        )
+    pricing_text = "\n".join(pricing_text_parts) if pricing_text_parts else "Aucune donnee de pricing disponible."
+    pricing_text += f"\n\n**Cout total estime : ${total_cost}/mois**"
+
+    # Formater les requirements
+    req_text = json.dumps(
+        {
+            "providers": [p.value for p in requirements.providers],
+            "regions": requirements.regions,
+            "budget_usd_month": str(requirements.budget_usd_month) if requirements.budget_usd_month else None,
+            "services_needed": requirements.services_needed,
+            "availability": requirements.availability,
+            "extra_constraints": requirements.extra_constraints,
+        },
+        indent=2,
+        ensure_ascii=False,
+    )
+
+    prompt = PROPOSAL_PROMPT.format(
+        requirements=req_text,
+        pricing_data=pricing_text,
+    )
+
+    try:
+        response = await llm.ainvoke([
+            SystemMessage(content=prompt),
+            HumanMessage(content="Genere la proposition d'architecture."),
+        ])
+    except Exception:
+        logger.exception("Erreur lors de l'appel Claude dans propose_architecture")
+        return {
+            "error_message": "Erreur lors de la generation de la proposition.",
+            "current_node": "propose_architecture",
+        }
+
+    proposal_text = response.content if isinstance(response.content, str) else str(response.content)
+
+    # Le markdown complet vit dans le panneau de droite. Dans le chat on ne
+    # pousse qu'un message court de transition pour ne pas dupliquer le
+    # contenu (cf. fix 2026-04-29 sur les fuites de chat).
+    short_msg = (
+        "J'ai prepare une proposition d'architecture, visible dans le panneau "
+        f"de droite. Cout total estime : ${total_cost:.2f}/mois. "
+        "Souhaitez-vous que je genere le fichier Terraform correspondant ?"
+    )
+
+    return {
+        "messages": [AIMessage(content=short_msg)],
+        "proposed_architecture": proposal_text,
+        "current_node": "await_confirmation",
+    }
+
+
+# ---------------------------------------------------------------------------
+# Noeud 4 : await_confirmation
+# ---------------------------------------------------------------------------
+
+
+async def await_confirmation(state: GraphState) -> dict[str, Any]:
+    """Analyse le dernier message utilisateur pour detecter la confirmation.
+
+    Appelle Claude avec un prompt minimal pour classifier le message
+    en 'confirm', 'modify' ou 'reject'.
+    """
+    llm = _get_llm()
+    messages = state["messages"]
+
+    # Trouver le dernier message utilisateur
+    last_user_message = ""
+    for msg in reversed(messages):
+        if isinstance(msg, HumanMessage):
+            last_user_message = msg.content
+            break
+
+    if not last_user_message:
+        return {
+            "architecture_confirmed": False,
+            "wants_modification": False,
+            "current_node": "await_confirmation",
+        }
+
+    prompt = (
+        f"L'utilisateur dit : '{last_user_message}'. Reponds uniquement par "
+        "'confirm' si l'utilisateur valide la proposition, 'modify' s'il veut "
+        "des ajustements, ou 'reject' s'il refuse completement. Un seul mot."
+    )
+
+    try:
+        response = await llm.ainvoke([
+            SystemMessage(content="Tu es un assistant de classification. Reponds par un seul mot."),
+            HumanMessage(content=prompt),
+        ])
+        decision = response.content.strip().lower() if isinstance(response.content, str) else "modify"
+    except Exception:
+        logger.warning("Echec de la detection de confirmation, defaut : modify")
+        decision = "modify"
+
+    if "confirm" in decision:
+        logger.info("Confirmation detectee : l'utilisateur valide la proposition.")
+        return {
+            "messages": [AIMessage(content="Parfait ! Je lance la generation du fichier Terraform.")],
+            "architecture_confirmed": True,
+            "wants_modification": False,
+            "current_node": "await_confirmation",
+        }
+    elif "reject" in decision:
+        logger.info("Rejet detecte : retour a la collecte d'informations.")
+        return {
+            "messages": [AIMessage(
+                content="Compris, on repart de zero. Quel type d'infrastructure souhaitez-vous ?"
+            )],
+            "architecture_confirmed": False,
+            "wants_modification": False,
+            "requirements": ArchitectureRequirements(),
+            "current_node": "await_confirmation",
+        }
+    else:
+        logger.info("Modification demandee : retour a la proposition.")
+        return {
+            "messages": [AIMessage(
+                content="D'accord, quels ajustements souhaitez-vous apporter a la proposition ?"
+            )],
+            "architecture_confirmed": False,
+            "wants_modification": True,
+            "current_node": "await_confirmation",
+        }
+
+
+# ---------------------------------------------------------------------------
+# Noeud 5 : generate_terraform (stub — etape 5)
+# ---------------------------------------------------------------------------
+
+
+async def generate_terraform(state: GraphState) -> dict[str, Any]:
+    """Genere le fichier Terraform correspondant a l'architecture confirmee.
+
+    .. note::
+        Stub pour l'etape 4. L'implementation complete est prevue a l'etape 5.
+    """
+    # TODO: etape 5 — implementation complete de la generation Terraform
+    logger.info("generate_terraform : stub actif (etape 5 a venir)")
+    return {
+        "messages": [AIMessage(
+            content=(
+                "La generation Terraform est en cours de developpement "
+                "(implementee a l'etape 5). Votre architecture a ete validee "
+                "et sera bientot convertie en fichier `.tf` !"
+            )
+        )],
+        "terraform_ready": True,
+        "current_node": "done",
+    }
+
+
+# ---------------------------------------------------------------------------
+# Noeud 6 : handle_error
+# ---------------------------------------------------------------------------
+
+
+async def handle_error(state: GraphState) -> dict[str, Any]:
+    """Gere les erreurs survenues dans les autres noeuds.
+
+    Logue l'erreur complete, retourne un message lisible a l'utilisateur
+    sans exposer les details techniques, et remet le graphe en etat de
+    continuer la conversation.
+    """
+    error_msg = state.get("error_message", "Erreur inconnue")
+    logger.error("Erreur dans le graphe : %s", error_msg)
+
+    return {
+        "messages": [AIMessage(content=_APOLOGY_MESSAGE)],
+        "error_message": None,
+        "current_node": "gather_requirements",
+    }
