@@ -29,8 +29,11 @@ from app.agent.models import (
 )
 from app.agent.nodes import (
     _compute_missing_info,
+    _content_to_text,
     _extract_requirements_block,
     _merge_requirements,
+    _total_monthly_cost,
+    format_pricing_recap,
     handle_error,
 )
 
@@ -484,6 +487,70 @@ class TestNodes:
         assert result["current_node"] == "await_confirmation"
         assert len(result["messages"]) == 1
 
+    @patch("app.agent.nodes._get_llm")
+    async def test_propose_architecture_with_content_blocks(
+        self, mock_get_llm: MagicMock
+    ) -> None:
+        """Une reponse en liste de blocs (thinking + text) ne fuit pas la repr brute.
+
+        claude-sonnet-5 peut retourner response.content sous forme de liste ;
+        le panneau affichait alors "[{'signature': ...}]" (bug UI).
+        """
+        from app.agent.nodes import propose_architecture
+
+        mock_llm = AsyncMock()
+        mock_llm.ainvoke = AsyncMock(
+            return_value=_mock_llm_response(
+                [
+                    {"type": "thinking", "thinking": "...", "signature": "Es0ZCmMIDxg"},
+                    {"type": "text", "text": "## Architecture proposee\n\n- EC2 : $33.40/mois"},
+                ]
+            )
+        )
+        mock_get_llm.return_value = mock_llm
+
+        state = _make_state(
+            requirements=ArchitectureRequirements(
+                providers=[CloudProvider.AWS],
+                regions=["eu-west-3"],
+                services_needed=["compute"],
+            ),
+        )
+        result = await propose_architecture(state)
+
+        proposal = result["proposed_architecture"]
+        assert proposal == "## Architecture proposee\n\n- EC2 : $33.40/mois"
+        assert "signature" not in proposal
+
+    @patch("app.agent.nodes._get_llm")
+    async def test_await_confirmation_confirm_with_content_blocks(
+        self, mock_get_llm: MagicMock
+    ) -> None:
+        """La classification lit le bloc texte meme si content est une liste."""
+        from app.agent.nodes import await_confirmation
+
+        mock_llm = AsyncMock()
+        mock_llm.ainvoke = AsyncMock(
+            return_value=_mock_llm_response(
+                [
+                    {"type": "thinking", "thinking": "...", "signature": "abc"},
+                    {"type": "text", "text": "confirm"},
+                ]
+            )
+        )
+        mock_get_llm.return_value = mock_llm
+
+        state = _make_state(
+            messages=[
+                AIMessage(content="Voici ma proposition..."),
+                HumanMessage(content="Oui c'est parfait, go !"),
+            ],
+            current_node="await_confirmation",
+        )
+        result = await await_confirmation(state)
+
+        assert result["architecture_confirmed"] is True
+
     async def test_handle_error_resets_error_message(self) -> None:
         """handle_error met error_message a None et remet current_node."""
         state = _make_state(
@@ -511,7 +578,8 @@ class TestNodes:
     async def test_await_confirmation_confirm(
         self, mock_get_llm: MagicMock
     ) -> None:
-        """await_confirmation detecte une confirmation."""
+        """await_confirmation detecte une confirmation et poste le recap tarifaire."""
+        from app.infracost.models import ServicePricing
         from app.agent.nodes import await_confirmation
 
         mock_llm = AsyncMock()
@@ -526,11 +594,58 @@ class TestNodes:
                 HumanMessage(content="Oui c'est parfait, go !"),
             ],
             current_node="await_confirmation",
+            pricing_data=[
+                ServicePricing(
+                    provider="aws",
+                    service_name="EC2 t3.medium",
+                    region="eu-west-1",
+                    monthly_cost=Decimal("30.37"),
+                ),
+                ServicePricing(
+                    provider="aws",
+                    service_name="RDS db.t3.medium",
+                    region="eu-west-1",
+                    monthly_cost=Decimal("49.06"),
+                ),
+            ],
         )
         result = await await_confirmation(state)
 
         assert result["architecture_confirmed"] is True
         assert result["wants_modification"] is False
+        content = result["messages"][0].content
+        assert "EC2 t3.medium" in content
+        assert "eu-west-1" in content
+        assert "$79.43" in content
+        assert "generation du fichier Terraform" in content
+
+    @patch("app.agent.nodes._get_llm")
+    async def test_await_confirmation_confirm_without_pricing(
+        self, mock_get_llm: MagicMock
+    ) -> None:
+        """Sans pricing_data, la confirmation degrade en message sans tableau."""
+        from app.agent.nodes import await_confirmation
+
+        mock_llm = AsyncMock()
+        mock_llm.ainvoke = AsyncMock(
+            return_value=_mock_llm_response("confirm")
+        )
+        mock_get_llm.return_value = mock_llm
+
+        state = _make_state(
+            messages=[
+                AIMessage(content="Voici ma proposition..."),
+                HumanMessage(content="Oui c'est parfait, go !"),
+            ],
+            current_node="await_confirmation",
+            pricing_data=[],
+        )
+        result = await await_confirmation(state)
+
+        assert result["architecture_confirmed"] is True
+        content = result["messages"][0].content
+        assert "|" not in content
+        assert "generation du fichier Terraform" in content
 
     @patch("app.agent.nodes._get_llm")
     async def test_await_confirmation_modify(
@@ -594,6 +709,83 @@ class TestUtilities:
         reqs = ArchitectureRequirements()
         missing = _compute_missing_info(reqs)
         assert len(missing) == 3  # provider, region, budget/services
+
+    def test_content_to_text_passthrough_str(self) -> None:
+        """Une chaine est retournee telle quelle."""
+        assert _content_to_text("Bonjour") == "Bonjour"
+
+    def test_content_to_text_extracts_text_blocks(self) -> None:
+        """Seuls les blocs texte sont conserves, le thinking est ignore."""
+        content = [
+            {"signature": "Es0ZCmMIDxg...", "thinking": "raisonnement interne", "type": "thinking"},
+            {"type": "text", "text": "## Architecture proposee\n\n- EC2"},
+            {"type": "text", "text": "\n- RDS"},
+        ]
+        result = _content_to_text(content)
+        assert result == "## Architecture proposee\n\n- EC2\n- RDS"
+        assert "signature" not in result
+
+    def test_content_to_text_plain_strings_and_empty(self) -> None:
+        """Blocs chaines concatenes ; liste sans bloc texte -> chaine vide."""
+        assert _content_to_text(["Bon", "jour"]) == "Bonjour"
+        assert _content_to_text([{"type": "thinking", "thinking": "..."}]) == ""
+        assert _content_to_text([]) == ""
+
+    def test_format_pricing_recap_builds_table(self) -> None:
+        """Le recap contient le tableau GFM, chaque service et le total."""
+        from app.infracost.models import ServicePricing
+
+        pricing = [
+            ServicePricing(
+                provider="aws",
+                service_name="EC2 t3.medium",
+                region="eu-west-1",
+                monthly_cost=Decimal("30.37"),
+            ),
+            ServicePricing(
+                provider="aws",
+                service_name="RDS db.t3.medium",
+                region="eu-west-1",
+                monthly_cost=Decimal("49.06"),
+            ),
+        ]
+        recap = format_pricing_recap(pricing)
+
+        assert "| Service |" in recap
+        assert "EC2 t3.medium" in recap
+        assert "RDS db.t3.medium" in recap
+        assert "eu-west-1" in recap
+        assert "$30.37" in recap
+        assert "$49.06" in recap
+        assert "$79.43" in recap  # total
+
+    def test_format_pricing_recap_empty(self) -> None:
+        """Liste vide ou None : phrase de repli, pas de tableau."""
+        for empty in ([], None):
+            recap = format_pricing_recap(empty)
+            assert "|" not in recap
+            assert "Aucune donnee de tarification" in recap
+
+    def test_total_monthly_cost(self) -> None:
+        """La somme est exacte en Decimal, 0 sur liste vide."""
+        from app.infracost.models import ServicePricing
+
+        pricing = [
+            ServicePricing(
+                provider="aws",
+                service_name="EC2 t3.medium",
+                region="eu-west-1",
+                monthly_cost=Decimal("30.37"),
+            ),
+            ServicePricing(
+                provider="aws",
+                service_name="RDS db.t3.medium",
+                region="eu-west-1",
+                monthly_cost=Decimal("49.06"),
+            ),
+        ]
+        assert _total_monthly_cost(pricing) == Decimal("79.43")
+        assert _total_monthly_cost([]) == Decimal("0")
 
 
 # ======================================================================

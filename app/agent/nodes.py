@@ -11,7 +11,7 @@ import json
 import logging
 import re
 from decimal import Decimal
-from typing import Any
+from typing import TYPE_CHECKING, Any
 
 from langchain_anthropic import ChatAnthropic
 from langchain_core.messages import AIMessage, HumanMessage, SystemMessage
@@ -23,6 +23,9 @@ from app.agent.models import (
 )
 from app.agent.prompts import EXTRACTION_PROMPT, PROPOSAL_PROMPT, SYSTEM_PROMPT
 from app.config import get_settings
+
+if TYPE_CHECKING:
+    from app.infracost.models import ServicePricing
 
 logger = logging.getLogger(__name__)
 
@@ -172,6 +175,75 @@ def _compute_missing_info(reqs: ArchitectureRequirements) -> list[str]:
     return missing
 
 
+def _content_to_text(content: str | list[Any]) -> str:
+    """Extrait le texte d'un ``response.content`` LangChain.
+
+    claude-sonnet-5 peut retourner une liste de blocs de contenu
+    (bloc thinking avec signature + bloc texte) au lieu d'une chaine.
+    Seuls les blocs texte sont conserves ; ``str(content)`` sur la liste
+    produirait la repr Python brute (bug d'affichage du panneau).
+
+    Args:
+        content: Contenu du message — chaine ou liste de blocs.
+
+    Returns:
+        Le texte concatene des blocs texte, chaine vide si aucun.
+    """
+    if isinstance(content, str):
+        return content
+    parts: list[str] = []
+    for block in content:
+        if isinstance(block, str):
+            parts.append(block)
+        elif isinstance(block, dict) and block.get("type") == "text":
+            parts.append(block.get("text", ""))
+    return "".join(parts)
+
+
+def _total_monthly_cost(pricing_data: list[ServicePricing]) -> Decimal:
+    """Somme les couts mensuels d'une liste de ServicePricing.
+
+    Args:
+        pricing_data: Resultats de pricing normalises (USD/mois).
+
+    Returns:
+        Le cout mensuel total en Decimal, ``Decimal("0")`` si la liste est vide.
+    """
+    total = Decimal("0")
+    for p in pricing_data:
+        total += p.monthly_cost if hasattr(p, "monthly_cost") else Decimal("0")
+    return total
+
+
+_NO_PRICING_FALLBACK = (
+    "Aucune donnee de tarification disponible pour cette architecture."
+)
+
+
+def format_pricing_recap(pricing_data: list[ServicePricing] | None) -> str:
+    """Construit le recap tarifaire markdown (tableau GFM + total) pour le chat.
+
+    Args:
+        pricing_data: Resultats de pricing normalises, ou None.
+
+    Returns:
+        Un tableau markdown ``| Service | Region | Cout mensuel |`` suivi du
+        total mensuel en gras, ou une phrase de repli si aucune donnee.
+    """
+    if not pricing_data:
+        return _NO_PRICING_FALLBACK
+
+    lines = [
+        "| Service | Region | Cout mensuel |",
+        "|---|---|---|",
+    ]
+    for p in pricing_data:
+        lines.append(f"| {p.service_name} | {p.region} | ${p.monthly_cost:.2f} |")
+
+    total = _total_monthly_cost(pricing_data)
+    return "\n".join(lines) + f"\n\n**Total estime : ${total:.2f}/mois**"
+
+
 # ---------------------------------------------------------------------------
 # Noeud 1 : gather_requirements
 # ---------------------------------------------------------------------------
@@ -198,7 +270,7 @@ async def gather_requirements(state: GraphState) -> dict[str, Any]:
             "current_node": "gather_requirements",
         }
 
-    raw_text = response.content if isinstance(response.content, str) else str(response.content)
+    raw_text = _content_to_text(response.content)
 
     # --- Extraction des requirements ---
     requirements = state["requirements"]
@@ -230,11 +302,7 @@ async def gather_requirements(state: GraphState) -> dict[str, Any]:
                     extraction_messages,
                     config={"tags": [INTERNAL_LLM_TAG]},
                 )
-                raw_extraction = (
-                    extraction_response.content
-                    if isinstance(extraction_response.content, str)
-                    else str(extraction_response.content)
-                )
+                raw_extraction = _content_to_text(extraction_response.content)
                 raw_extraction = (
                     raw_extraction.strip()
                     .removeprefix("```json")
@@ -406,10 +474,9 @@ async def propose_architecture(state: GraphState) -> dict[str, Any]:
 
     # Formater les donnees de pricing pour le prompt
     pricing_text_parts: list[str] = []
-    total_cost = Decimal("0")
+    total_cost = _total_monthly_cost(pricing_data)
     for p in pricing_data:
         cost = p.monthly_cost if hasattr(p, "monthly_cost") else Decimal("0")
-        total_cost += cost
         pricing_text_parts.append(
             f"- {p.service_name} ({p.region}) : ${cost}/mois"
         )
@@ -448,7 +515,7 @@ async def propose_architecture(state: GraphState) -> dict[str, Any]:
             "current_node": "propose_architecture",
         }
 
-    proposal_text = response.content if isinstance(response.content, str) else str(response.content)
+    proposal_text = _content_to_text(response.content)
 
     # Le markdown complet vit dans le panneau de droite. Dans le chat on ne
     # pousse qu'un message court de transition pour ne pas dupliquer le
@@ -515,15 +582,28 @@ async def await_confirmation(state: GraphState) -> dict[str, Any]:
             ],
             config={"tags": [INTERNAL_LLM_TAG]},
         )
-        decision = response.content.strip().lower() if isinstance(response.content, str) else "modify"
+        # Chaine vide (aucun bloc texte) => tombe dans la branche "modify"
+        decision = _content_to_text(response.content).strip().lower()
     except Exception:
         logger.warning("Echec de la detection de confirmation, defaut : modify")
         decision = "modify"
 
     if "confirm" in decision:
         logger.info("Confirmation detectee : l'utilisateur valide la proposition.")
+        pricing_data = state.get("pricing_data") or []
+        recap = format_pricing_recap(pricing_data)
+        intro = (
+            "Voici le recapitulatif tarifaire de l'architecture retenue :\n\n"
+            if pricing_data
+            else ""
+        )
+        content = (
+            "✅ Architecture validee !\n\n"
+            f"{intro}{recap}\n\n"
+            "Parfait, je lance la generation du fichier Terraform."
+        )
         return {
-            "messages": [AIMessage(content="Parfait ! Je lance la generation du fichier Terraform.")],
+            "messages": [AIMessage(content=content)],
             "architecture_confirmed": True,
             "wants_modification": False,
             "current_node": "await_confirmation",
