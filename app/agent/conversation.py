@@ -235,6 +235,7 @@ class ConversationManager:
             wants_modification=False,
             current_node="gather_requirements",
             error_message=None,
+            user_facing_error=None,
             terraform_ready=False,
         )
 

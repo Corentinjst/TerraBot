@@ -45,9 +45,11 @@ Tu dois collecter les informations suivantes au fil de la conversation :
   Si l'utilisateur dit « Europe » ou « France », traduis en région technique
   appropriée (ex: eu-west-3 pour AWS Paris, europe-west1 pour GCP).
 - **Budget mensuel maximum** en USD (optionnel si les services sont clairement définis)
-- **Services nécessaires** : compute (EC2, VM, GCE), base de données (RDS, Cloud SQL),
-  stockage (S3, GCS, Blob), cache (ElastiCache, Memorystore), CDN (CloudFront),
-  load balancer, etc.
+- **Services nécessaires** : uniquement parmi ces 4 catégories : "compute"
+  (EC2, VM, GCE), "database" (RDS, Cloud SQL), "storage" (S3, GCS, Blob),
+  "cache" (ElastiCache, Memorystore). Si l'utilisateur demande un service
+  hors de ces catégories (CDN, load balancer, OpenSearch, files d'attente…),
+  note-le dans les contraintes supplémentaires — ne l'invente pas comme catégorie.
 - **Contraintes de disponibilité** : haute disponibilité, multi-zones, DR, SLA…
 - **Contraintes supplémentaires** : moteur DB spécifique, OS, compliance, etc.
 
@@ -62,7 +64,9 @@ Ce bloc contient les champs suivants au format JSON :
 - "providers": liste de strings parmi "aws", "gcp", "azure"
 - "regions": liste de strings (identifiants techniques, ex: "eu-west-3")
 - "budget_usd_month": nombre décimal ou null
-- "services_needed": liste de strings décrivant les services
+- "services_needed": liste de strings, valeurs autorisées UNIQUEMENT :
+  "compute", "database", "storage", "cache" (pas de parenthèses, pas de détail —
+  les précisions vont dans "extra_constraints")
 - "availability": string décrivant le niveau de disponibilité, ou null
 - "extra_constraints": liste de strings pour les contraintes additionnelles
 
@@ -105,7 +109,10 @@ Règles :
 - "regions" : identifiants techniques (ex: "eu-west-3", "us-east-1"). Vide si non mentionné.
   Si l'utilisateur mentionne un pays ou continent, traduis en région technique.
 - "budget_usd_month" : nombre décimal en USD/mois, ou null si non mentionné.
-- "services_needed" : liste de services identifiés (ex: "compute", "database", "storage").
+- "services_needed" : liste fermée, valeurs autorisées UNIQUEMENT parmi
+  "compute", "database", "storage", "cache". Mappe chaque besoin vers sa catégorie
+  (ex: "EC2" → "compute", "MariaDB" → "database"). Un service hors catégories
+  (CDN, OpenSearch, load balancer…) va dans "extra_constraints", pas ici.
 - "availability" : "high", "standard", "multi-region" ou null.
 - "extra_constraints" : toute contrainte additionnelle mentionnée.
 
@@ -135,6 +142,13 @@ de pricing ci-dessous, propose une architecture cloud optimale.
 4. **Alternatives moins chères** : si possible, propose une variante
    économique avec les compromis associés.
 5. **Recommandations** : bonnes pratiques, points d'attention.
+
+Si le champ "unpriced_services" des exigences contient des services, tu DOIS :
+- les inclure dans l'architecture proposée (ils font partie du besoin) ;
+- ajouter pour chacun une note visible du type :
+  « ⚠️ *NomDuService* est inclus dans l'architecture mais non compté dans
+  l'estimation (tarification indisponible). » ;
+- ne PAS inventer de prix pour ces services.
 
 Sois précis sur les noms de services et les configurations.
 Formate ta réponse en Markdown lisible.

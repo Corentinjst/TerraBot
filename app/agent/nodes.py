@@ -102,9 +102,11 @@ _APOLOGY_MESSAGE = (
 def _get_llm() -> ChatAnthropic:
     """Retourne une instance ChatAnthropic configuree depuis les settings."""
     settings = get_settings()
+    # NB: les modèles Claude 5 / 4.8 rejettent tout paramètre d'échantillonnage
+    # non par défaut (temperature/top_p/top_k renvoient un 400). On pilote donc
+    # le comportement par le prompt, sans passer `temperature`.
     return ChatAnthropic(
         model=settings.claude_model,
-        temperature=settings.claude_temperature,
         max_tokens=settings.claude_max_tokens,
         anthropic_api_key=settings.anthropic_api_key.get_secret_value(),
     )
@@ -137,6 +139,7 @@ def _merge_requirements(
             else current.budget_usd_month
         ),
         services_needed=new.services_needed or current.services_needed,
+        unpriced_services=new.unpriced_services or current.unpriced_services,
         availability=(
             new.availability
             if new.availability is not None
@@ -153,7 +156,11 @@ def _compute_missing_info(reqs: ArchitectureRequirements) -> list[str]:
         missing.append("cloud provider (AWS, GCP, Azure)")
     if not reqs.regions:
         missing.append("deployment region")
-    if reqs.budget_usd_month is None and not reqs.services_needed:
+    if (
+        reqs.budget_usd_month is None
+        and not reqs.services_needed
+        and not reqs.unpriced_services
+    ):
         missing.append("monthly budget or desired services")
     return missing
 
@@ -253,18 +260,42 @@ async def fetch_pricing(state: GraphState) -> dict[str, Any]:
     from app.infracost.models import InfracostQuery
 
     requirements = state["requirements"]
+
+    # Degradation gracieuse : les services non tarifables sont deja isoles
+    # dans requirements.unpriced_services par le validator Pydantic. Si AUCUN
+    # service n'est tarifable, on repond avec un message explicite plutot
+    # que l'excuse generique.
+    if not requirements.services_needed and requirements.unpriced_services:
+        unsupported = ", ".join(requirements.unpriced_services)
+        supported = ", ".join(SERVICE_MAP.keys())
+        logger.warning(
+            "Aucun service tarifable (non supportes : %s)", unsupported
+        )
+        return {
+            "error_message": "Aucun service tarifable dans la demande.",
+            "user_facing_error": (
+                f"Je ne dispose pas encore de tarification pour : {unsupported}. "
+                f"Je peux chiffrer les categories suivantes : {supported}. "
+                "Voulez-vous reformuler votre besoin autour de ces services, "
+                "ou continuer sans estimation de prix pour les autres ?"
+            ),
+            "current_node": "fetch_pricing",
+        }
+
     client = get_infracost_client()
 
     pricing_results: list[Any] = []
 
     try:
-        for service_name in requirements.services_needed:
-            service_key = service_name.lower().strip()
+        for service_type in requirements.services_needed:
+            # services_needed contient des ServiceType — le lookup ne peut
+            # normalement plus echouer. On garde un .get() defensif.
+            service_key = service_type.value
             service_mapping = SERVICE_MAP.get(service_key)
 
             if service_mapping is None:
                 logger.warning(
-                    "Service '%s' non trouve dans SERVICE_MAP, ignore.", service_name
+                    "Service '%s' non trouve dans SERVICE_MAP, ignore.", service_key
                 )
                 continue
 
@@ -333,6 +364,13 @@ async def fetch_pricing(state: GraphState) -> dict[str, Any]:
             "current_node": "fetch_pricing",
         }
 
+    if requirements.unpriced_services:
+        logger.info(
+            "Pricing partiel : %d service(s) sans tarification (%s)",
+            len(requirements.unpriced_services),
+            ", ".join(requirements.unpriced_services),
+        )
+
     return {
         "pricing_data": pricing_results,
         "current_node": "fetch_pricing",
@@ -372,7 +410,8 @@ async def propose_architecture(state: GraphState) -> dict[str, Any]:
             "providers": [p.value for p in requirements.providers],
             "regions": requirements.regions,
             "budget_usd_month": str(requirements.budget_usd_month) if requirements.budget_usd_month else None,
-            "services_needed": requirements.services_needed,
+            "services_needed": [s.value for s in requirements.services_needed],
+            "unpriced_services": requirements.unpriced_services,
             "availability": requirements.availability,
             "extra_constraints": requirements.extra_constraints,
         },
@@ -402,9 +441,16 @@ async def propose_architecture(state: GraphState) -> dict[str, Any]:
     # Le markdown complet vit dans le panneau de droite. Dans le chat on ne
     # pousse qu'un message court de transition pour ne pas dupliquer le
     # contenu (cf. fix 2026-04-29 sur les fuites de chat).
+    unpriced_note = ""
+    if requirements.unpriced_services:
+        unpriced_note = (
+            " Note : je n'ai pas de tarification pour "
+            f"{', '.join(requirements.unpriced_services)} — ce(s) service(s) "
+            "figure(nt) dans l'architecture mais pas dans l'estimation."
+        )
     short_msg = (
         "J'ai prepare une proposition d'architecture, visible dans le panneau "
-        f"de droite. Cout total estime : ${total_cost:.2f}/mois. "
+        f"de droite. Cout total estime : ${total_cost:.2f}/mois.{unpriced_note} "
         "Souhaitez-vous que je genere le fichier Terraform correspondant ?"
     )
 
@@ -531,8 +577,14 @@ async def handle_error(state: GraphState) -> dict[str, Any]:
     error_msg = state.get("error_message", "Erreur inconnue")
     logger.error("Erreur dans le graphe : %s", error_msg)
 
+    # Si le noeud fautif a fourni un message destine a l'utilisateur
+    # (ex: services non tarifables), on l'affiche tel quel plutot que
+    # l'excuse generique.
+    user_message = state.get("user_facing_error") or _APOLOGY_MESSAGE
+
     return {
-        "messages": [AIMessage(content=_APOLOGY_MESSAGE)],
+        "messages": [AIMessage(content=user_message)],
         "error_message": None,
+        "user_facing_error": None,
         "current_node": "gather_requirements",
     }

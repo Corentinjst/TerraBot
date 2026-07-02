@@ -52,6 +52,7 @@ def _make_state(**overrides) -> GraphState:
         "wants_modification": False,
         "current_node": "gather_requirements",
         "error_message": None,
+        "user_facing_error": None,
         "terraform_ready": False,
     }
     defaults.update(overrides)
@@ -290,6 +291,94 @@ class TestNodes:
 
         # Pas de pricing_data, mais pas de crash non plus
         assert result.get("pricing_data") is None or len(result.get("pricing_data", [])) == 0
+
+    @patch("app.infracost.get_infracost_client")
+    async def test_fetch_pricing_partial_with_unpriced_services(
+        self, mock_get_client: MagicMock
+    ) -> None:
+        """Mix supporte/non supporte : pricing partiel, pas d'erreur."""
+        from app.infracost.models import ServicePricing
+        from app.agent.nodes import fetch_pricing
+
+        mock_pricing = ServicePricing(
+            provider="aws",
+            service_name="AmazonEC2 (eu-west-1)",
+            region="eu-west-1",
+            monthly_cost=Decimal("30.37"),
+            unit="USD/mo",
+        )
+        mock_client = AsyncMock()
+        mock_client.get_service_pricing = AsyncMock(return_value=mock_pricing)
+        mock_client.close = AsyncMock()
+        mock_get_client.return_value = mock_client
+
+        state = _make_state(
+            requirements=ArchitectureRequirements(
+                providers=[CloudProvider.AWS],
+                regions=["eu-west-1"],
+                services_needed=[
+                    "compute (EC2 for backend app)",
+                    "search (Amazon OpenSearch)",
+                ],
+            )
+        )
+        result = await fetch_pricing(state)
+
+        # Le service compute a ete tarife, OpenSearch ignore sans erreur
+        assert result.get("error_message") is None
+        assert len(result["pricing_data"]) == 1
+        assert state["requirements"].unpriced_services == [
+            "search (Amazon OpenSearch)"
+        ]
+
+    async def test_fetch_pricing_all_unpriced_returns_user_facing_error(
+        self,
+    ) -> None:
+        """100% non supporte : message utilisateur explicite, pas d'apologie."""
+        from app.agent.nodes import fetch_pricing
+
+        state = _make_state(
+            requirements=ArchitectureRequirements(
+                providers=[CloudProvider.AWS],
+                regions=["eu-west-1"],
+                services_needed=["OpenSearch", "CDN CloudFront"],
+            )
+        )
+        result = await fetch_pricing(state)
+
+        assert result["error_message"]  # route vers handle_error
+        user_msg = result["user_facing_error"]
+        # Le message liste les services non supportes et les categories dispo
+        assert "OpenSearch" in user_msg
+        assert "CDN CloudFront" in user_msg
+        for category in ("compute", "database", "storage", "cache"):
+            assert category in user_msg
+
+    async def test_handle_error_surfaces_user_facing_error(self) -> None:
+        """handle_error affiche user_facing_error au lieu de l'apologie generique."""
+        from app.agent.nodes import _APOLOGY_MESSAGE
+
+        state = _make_state(
+            error_message="Aucun service tarifable dans la demande.",
+            user_facing_error="Je ne connais pas la tarification d'OpenSearch.",
+        )
+        result = await handle_error(state)
+
+        assert result["messages"][0].content == (
+            "Je ne connais pas la tarification d'OpenSearch."
+        )
+        assert result["messages"][0].content != _APOLOGY_MESSAGE
+        assert result["error_message"] is None
+        assert result["user_facing_error"] is None
+
+    async def test_handle_error_falls_back_to_apology(self) -> None:
+        """Sans user_facing_error, handle_error garde le message generique."""
+        from app.agent.nodes import _APOLOGY_MESSAGE
+
+        state = _make_state(error_message="Erreur technique interne")
+        result = await handle_error(state)
+
+        assert result["messages"][0].content == _APOLOGY_MESSAGE
 
     @patch("app.agent.nodes._get_llm")
     async def test_propose_architecture_generates_proposal(

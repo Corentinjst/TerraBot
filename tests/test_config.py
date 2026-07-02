@@ -12,14 +12,14 @@ def test_settings_loads_from_env(monkeypatch: pytest.MonkeyPatch) -> None:
     """Les variables d'environnement sont bien lues et typées."""
     monkeypatch.setenv("ANTHROPIC_API_KEY", "sk-test")
     monkeypatch.setenv("INFRACOST_API_KEY", "ic-test")
-    monkeypatch.setenv("CLAUDE_MODEL", "claude-sonnet-4-20250514")
+    monkeypatch.setenv("CLAUDE_MODEL", "claude-sonnet-5")
     monkeypatch.setenv("CONVERSATION_MEMORY_LIMIT", "7")
     monkeypatch.setenv("USE_MOCK_INFRACOST", "true")
 
     settings = get_settings()
 
     assert settings.anthropic_api_key.get_secret_value() == "sk-test"
-    assert settings.claude_model == "claude-sonnet-4-20250514"
+    assert settings.claude_model == "claude-sonnet-5"
     assert settings.conversation_memory_limit == 7
     assert settings.use_mock_infracost is True
 

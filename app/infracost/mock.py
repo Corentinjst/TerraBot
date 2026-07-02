@@ -85,6 +85,54 @@ MOCK_CATALOG: dict[tuple[str, str], _MockEntry] = {
         "description": "Blob Storage, LRS, Hot tier",
         "default_region": "eastus",
     },
+    # GCP Compute Engine n2-standard-2 : $0.0971/hr → ~$70.88/mo
+    ("gcp", "Compute Engine"): {
+        "raw_price_usd": Decimal("0.0971"),
+        "unit": "Hrs",
+        "product_family": "Compute Instance",
+        "description": "N2 Instance Core + RAM, n2-standard-2",
+        "default_region": "us-central1",
+    },
+    # Azure VM D2s v3 : $0.096/hr → ~$70.08/mo
+    ("azure", "Virtual Machines"): {
+        "raw_price_usd": Decimal("0.096"),
+        "unit": "Hrs",
+        "product_family": "Compute Instance",
+        "description": "D2s v3, Linux, pay-as-you-go",
+        "default_region": "eastus",
+    },
+    # Azure SQL Database S2 : $0.101/hr → ~$73.73/mo
+    ("azure", "Azure SQL"): {
+        "raw_price_usd": Decimal("0.101"),
+        "unit": "Hrs",
+        "product_family": "Database Instance",
+        "description": "Azure SQL Database, Standard S2",
+        "default_region": "eastus",
+    },
+    # AWS ElastiCache cache.t3.medium : $0.068/hr → ~$49.64/mo
+    ("aws", "AmazonElastiCache"): {
+        "raw_price_usd": Decimal("0.068"),
+        "unit": "Hrs",
+        "product_family": "Cache Instance",
+        "description": "Redis, cache.t3.medium",
+        "default_region": "us-east-1",
+    },
+    # GCP Memorystore Redis Basic M1 : $0.049/hr → ~$35.77/mo
+    ("gcp", "Memorystore"): {
+        "raw_price_usd": Decimal("0.049"),
+        "unit": "Hrs",
+        "product_family": "Cache Instance",
+        "description": "Memorystore for Redis, Basic Tier, M1",
+        "default_region": "us-central1",
+    },
+    # Azure Cache for Redis C1 : $0.055/hr → ~$40.15/mo
+    ("azure", "Azure Cache"): {
+        "raw_price_usd": Decimal("0.055"),
+        "unit": "Hrs",
+        "product_family": "Cache Instance",
+        "description": "Azure Cache for Redis, Standard C1",
+        "default_region": "eastus",
+    },
 }
 
 # Facteurs de prix régionaux (simplification : seules quelques régions varient).

@@ -92,6 +92,28 @@ async def test_mock_unknown_service_raises(mock_client: MockInfracostClient) -> 
         await mock_client.get_service_pricing(unknown_query)
 
 
+async def test_mock_covers_full_service_map(
+    mock_client: MockInfracostClient,
+) -> None:
+    """Chaque paire (provider, service) de SERVICE_MAP doit résoudre dans le mock.
+
+    Garantit qu'un service valide côté agent ne peut pas échouer silencieusement
+    sous le mock (régression vue avec gcp/Compute Engine et tout le cache).
+    """
+    from app.agent.nodes import SERVICE_MAP
+
+    for category, providers in SERVICE_MAP.items():
+        for provider, service in providers.items():
+            query = InfracostQuery(
+                provider=provider,
+                service=service,
+                region="us-east-1",
+                description=f"{category} ({provider})",
+            )
+            pricing = await mock_client.get_service_pricing(query)
+            assert pricing.monthly_cost > 0, f"{provider}/{service}"
+
+
 async def test_pricing_comparison_cheapest(
     mock_client: MockInfracostClient,
     ec2_query: InfracostQuery,

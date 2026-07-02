@@ -32,7 +32,6 @@ class Settings(BaseSettings):
         anthropic_api_key: Clé API Claude (https://console.anthropic.com/).
         claude_model: Identifiant du modèle Claude utilisé pour la conversation.
         claude_max_tokens: Budget maximum de tokens par réponse du modèle.
-        claude_temperature: Température d'échantillonnage (0.0 = déterministe).
         infracost_api_key: Clé API Infracost. Obligatoire sauf si `use_mock_infracost` est True.
         infracost_api_url: Endpoint GraphQL Infracost.
         use_mock_infracost: Active les données mockées pour le dev et la démo hors quota.
@@ -53,9 +52,8 @@ class Settings(BaseSettings):
 
     # --- Claude / LLM ---
     anthropic_api_key: SecretStr
-    claude_model: str = "claude-sonnet-4-20250514"
+    claude_model: str = "claude-sonnet-5"
     claude_max_tokens: int = 4096
-    claude_temperature: float = 0.2
 
     # --- Infracost ---
     infracost_api_key: SecretStr | None = None

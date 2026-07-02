@@ -20,6 +20,8 @@ from app.agent.models import (
     ConversationContext,
     ConversationState,
     Message,
+    ServiceType,
+    normalize_service_name,
 )
 
 
@@ -70,6 +72,88 @@ class TestArchitectureRequirements:
             regions=["eu-west-1"],
         )
         assert reqs.is_complete is False
+
+    def test_is_complete_true_with_only_unpriced_services(self) -> None:
+        """Une demande 100% non tarifable doit quand meme avancer dans le graphe."""
+        reqs = ArchitectureRequirements(
+            providers=[CloudProvider.AWS],
+            regions=["eu-west-1"],
+            services_needed=["OpenSearch (recherche vectorielle)"],
+        )
+        assert reqs.services_needed == []
+        assert reqs.unpriced_services == ["OpenSearch (recherche vectorielle)"]
+        assert reqs.is_complete is True
+
+
+class TestServiceNormalization:
+    """Tests de la normalisation des noms de services libres vers ServiceType."""
+
+    @pytest.mark.parametrize(
+        ("raw", "expected"),
+        [
+            # Valeurs canoniques (insensibles a la casse)
+            ("compute", ServiceType.COMPUTE),
+            ("Database", ServiceType.DATABASE),
+            ("STORAGE", ServiceType.STORAGE),
+            ("cache", ServiceType.CACHE),
+            # Noms verbeux extraits par le LLM (cas reels des logs)
+            ("compute (EC2 for backend app)", ServiceType.COMPUTE),
+            ("compute (EC2 pour app + MariaDB)", ServiceType.COMPUTE),
+            # Synonymes EN/FR
+            ("EC2", ServiceType.COMPUTE),
+            ("virtual machine", ServiceType.COMPUTE),
+            ("serveur web", ServiceType.COMPUTE),
+            ("RDS MySQL", ServiceType.DATABASE),
+            ("base de données PostgreSQL", ServiceType.DATABASE),
+            ("bucket S3", ServiceType.STORAGE),
+            ("stockage objet", ServiceType.STORAGE),
+            ("Redis", ServiceType.CACHE),
+            # "redis database" doit etre classe cache, pas database
+            ("redis database", ServiceType.CACHE),
+        ],
+    )
+    def test_normalize_known_services(
+        self, raw: str, expected: ServiceType
+    ) -> None:
+        assert normalize_service_name(raw) is expected
+
+    @pytest.mark.parametrize(
+        "raw",
+        [
+            "OpenSearch (recherche vectorielle managée)",
+            "CDN CloudFront",
+            "load balancer",
+            "files d'attente SQS",
+        ],
+    )
+    def test_normalize_unknown_services_returns_none(self, raw: str) -> None:
+        assert normalize_service_name(raw) is None
+
+    def test_validator_splits_priced_and_unpriced(self) -> None:
+        """Le validator Pydantic route chaque service vers le bon champ."""
+        reqs = ArchitectureRequirements(
+            services_needed=[
+                "compute (EC2 for backend app)",
+                "compute (EC2 for MariaDB)",  # doublon apres normalisation
+                "search (Amazon OpenSearch)",
+            ],
+        )
+        assert reqs.services_needed == [ServiceType.COMPUTE]  # deduplique
+        assert reqs.unpriced_services == ["search (Amazon OpenSearch)"]
+
+    def test_validator_accepts_enum_members(self) -> None:
+        """Les ServiceType deja normalises passent tels quels."""
+        reqs = ArchitectureRequirements(
+            services_needed=[ServiceType.DATABASE, "storage"],
+        )
+        assert reqs.services_needed == [ServiceType.DATABASE, ServiceType.STORAGE]
+        assert reqs.unpriced_services == []
+
+    def test_validator_deduplicates_unpriced(self) -> None:
+        reqs = ArchitectureRequirements(
+            services_needed=["CDN", "CDN"],
+        )
+        assert reqs.unpriced_services == ["CDN"]
 
 
 class TestConversationContext:

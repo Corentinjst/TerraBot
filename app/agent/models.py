@@ -15,7 +15,7 @@ from uuid import uuid4
 
 from langchain_core.messages import BaseMessage
 from langgraph.graph.message import add_messages
-from pydantic import BaseModel, Field, computed_field
+from pydantic import BaseModel, Field, computed_field, model_validator
 
 from app.config import get_settings
 
@@ -40,8 +40,92 @@ class CloudProvider(str, Enum):
     AZURE = "azure"
 
 
+class ServiceType(str, Enum):
+    """Catégories de services supportées par le pricing Infracost.
+
+    Toute valeur de `services_needed` doit appartenir à cet enum — c'est
+    la clé de lookup de SERVICE_MAP dans `app/agent/nodes.py`.
+    """
+
+    COMPUTE = "compute"
+    DATABASE = "database"
+    STORAGE = "storage"
+    CACHE = "cache"
+
+
+# Mots-clés (lowercased) → catégorie. L'ordre compte : les mots-clés sont
+# testés dans l'ordre d'insertion, premier match gagne. On place les termes
+# les plus discriminants en premier (ex: "ec2" avant "mariadb" pour que
+# "EC2 pour MariaDB" soit classé compute et non database).
+_SERVICE_SYNONYMS: dict[str, ServiceType] = {
+    # --- compute ---
+    "compute": ServiceType.COMPUTE,
+    "ec2": ServiceType.COMPUTE,
+    "gce": ServiceType.COMPUTE,
+    "virtual machine": ServiceType.COMPUTE,
+    "vm": ServiceType.COMPUTE,
+    "instance": ServiceType.COMPUTE,
+    "serveur": ServiceType.COMPUTE,
+    "server": ServiceType.COMPUTE,
+    # --- cache (avant database : "redis database" → cache) ---
+    "cache": ServiceType.CACHE,
+    "redis": ServiceType.CACHE,
+    "memcached": ServiceType.CACHE,
+    "memorystore": ServiceType.CACHE,
+    # --- database ---
+    "database": ServiceType.DATABASE,
+    "rds": ServiceType.DATABASE,
+    "sql": ServiceType.DATABASE,
+    "mariadb": ServiceType.DATABASE,
+    "mysql": ServiceType.DATABASE,
+    "postgres": ServiceType.DATABASE,
+    "aurora": ServiceType.DATABASE,
+    "base de données": ServiceType.DATABASE,
+    "base de donnees": ServiceType.DATABASE,
+    "bdd": ServiceType.DATABASE,
+    # --- storage ---
+    "storage": ServiceType.STORAGE,
+    "s3": ServiceType.STORAGE,
+    "gcs": ServiceType.STORAGE,
+    "blob": ServiceType.STORAGE,
+    "bucket": ServiceType.STORAGE,
+    "stockage": ServiceType.STORAGE,
+}
+
+
+def normalize_service_name(name: str) -> ServiceType | None:
+    """Normalise un nom de service libre vers une catégorie supportée.
+
+    Tente d'abord un match exact sur les valeurs de l'enum, puis un match
+    par sous-chaîne sur les synonymes connus (FR/EN). Retourne None si
+    aucun mot-clé ne correspond (service non tarifable, ex: "OpenSearch").
+
+    Args:
+        name: Nom de service tel qu'extrait par le LLM
+            (ex: "compute (EC2 for backend app)").
+
+    Returns:
+        La catégorie ServiceType correspondante, ou None si inconnue.
+    """
+    lowered = name.lower().strip()
+    try:
+        return ServiceType(lowered)
+    except ValueError:
+        pass
+    for keyword, service_type in _SERVICE_SYNONYMS.items():
+        if keyword in lowered:
+            return service_type
+    return None
+
+
 class ArchitectureRequirements(BaseModel):
     """Paramètres d'architecture extraits de la conversation.
+
+    Les services extraits par le LLM sont normalisés en `ServiceType` :
+    les noms libres reconnus (ex: "EC2 pour le backend") sont mappés vers
+    leur catégorie, et les services sans tarification connue (ex:
+    "OpenSearch") sont conservés tels quels dans `unpriced_services`
+    pour être signalés à l'utilisateur.
 
     Le champ `is_complete` est calculé automatiquement : il est True
     lorsque l'agent dispose d'au moins un provider, une région, et
@@ -51,18 +135,62 @@ class ArchitectureRequirements(BaseModel):
     providers: list[CloudProvider] = Field(default_factory=list)
     regions: list[str] = Field(default_factory=list)
     budget_usd_month: Decimal | None = None
-    services_needed: list[str] = Field(default_factory=list)
+    services_needed: list[ServiceType] = Field(default_factory=list)
+    unpriced_services: list[str] = Field(default_factory=list)
     availability: str | None = None
     extra_constraints: list[str] = Field(default_factory=list)
+
+    @model_validator(mode="before")
+    @classmethod
+    def _normalize_services(cls, data: Any) -> Any:
+        """Normalise les noms de services libres avant validation.
+
+        Chaque entrée de `services_needed` est mappée vers un `ServiceType`
+        via `normalize_service_name`. Les entrées non reconnues sont
+        déplacées vers `unpriced_services` (label original conservé).
+        """
+        if not isinstance(data, dict):
+            return data
+        raw_services = data.get("services_needed") or []
+        if not isinstance(raw_services, list):
+            return data
+
+        normalized: list[ServiceType] = []
+        unpriced: list[str] = list(data.get("unpriced_services") or [])
+        for entry in raw_services:
+            if isinstance(entry, ServiceType):
+                service_type: ServiceType | None = entry
+            elif isinstance(entry, str):
+                service_type = normalize_service_name(entry)
+            else:
+                continue
+            if service_type is not None:
+                if service_type not in normalized:
+                    normalized.append(service_type)
+            elif entry not in unpriced:
+                logger.info("Service sans tarification connue : %r", entry)
+                unpriced.append(entry)
+
+        data["services_needed"] = normalized
+        data["unpriced_services"] = unpriced
+        return data
 
     @computed_field  # type: ignore[prop-decorator]
     @property
     def is_complete(self) -> bool:
-        """True quand les informations minimales sont réunies."""
+        """True quand les informations minimales sont réunies.
+
+        Les services non tarifables comptent aussi : une demande portant
+        uniquement sur un service non supporté doit avancer dans le graphe
+        pour recevoir un message explicite (plutôt que boucler sur la
+        collecte d'informations).
+        """
         has_provider = len(self.providers) > 0
         has_region = len(self.regions) > 0
         has_budget_or_services = (
-            self.budget_usd_month is not None or len(self.services_needed) > 0
+            self.budget_usd_month is not None
+            or len(self.services_needed) > 0
+            or len(self.unpriced_services) > 0
         )
         return has_provider and has_region and has_budget_or_services
 
@@ -157,6 +285,7 @@ class GraphState(TypedDict):
     wants_modification: bool
     current_node: str
     error_message: str | None
+    user_facing_error: str | None
     terraform_ready: bool
 
 
