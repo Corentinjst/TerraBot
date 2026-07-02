@@ -222,6 +222,61 @@ class TestConversationManagerFacade:
         assert isinstance(response.state, ConversationState)
         assert isinstance(response.requirements, ArchitectureRequirements)
 
+    async def test_stream_message_skips_internal_llm_chunks(
+        self, mock_settings
+    ) -> None:
+        """Les chunks tagues INTERNAL_LLM_TAG ne sont pas streames vers le chat.
+
+        Reproduit la fuite du 2026-07-02 : le fallback EXTRACTION_PROMPT
+        s'execute dans gather_requirements (noeud user-facing) et son JSON
+        etait streame a la suite du message conversationnel.
+        """
+        from langchain_core.messages import AIMessage
+
+        from app.agent.conversation import ConversationManager
+        from app.agent.nodes import INTERNAL_LLM_TAG
+
+        def make_event(content: str, tags: list[str] | None = None) -> dict:
+            chunk = MagicMock()
+            chunk.content = content
+            return {
+                "event": "on_chat_model_stream",
+                "metadata": {"langgraph_node": "gather_requirements"},
+                "tags": tags or [],
+                "data": {"chunk": chunk},
+            }
+
+        events = [
+            make_event("Sur quel provider "),
+            make_event("souhaites-tu deployer ?"),
+            # Fallback extraction : meme noeud, mais tague interne
+            make_event('```json {"providers": []', tags=[INTERNAL_LLM_TAG]),
+            make_event(', "services_needed": ["database"]}', tags=[INTERNAL_LLM_TAG]),
+        ]
+
+        class _FakeGraph:
+            async def astream_events(self, state, version):
+                for ev in events:
+                    yield ev
+
+            async def ainvoke(self, state):
+                return {
+                    **state,
+                    "messages": list(state["messages"])
+                    + [AIMessage(content="Sur quel provider souhaites-tu deployer ?")],
+                }
+
+        manager = ConversationManager(settings=mock_settings)
+        manager._graph = _FakeGraph()
+
+        streamed = "".join(
+            [token async for token in manager.stream_message("Un help center RAG")]
+        )
+
+        assert "Sur quel provider souhaites-tu deployer ?" in streamed
+        assert "json" not in streamed
+        assert "providers" not in streamed
+
     @patch("app.agent.nodes._get_llm")
     async def test_requirements_block_stripped_from_display(
         self, mock_get_llm: MagicMock, mock_settings

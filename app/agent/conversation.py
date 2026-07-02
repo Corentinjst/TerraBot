@@ -23,7 +23,7 @@ from app.agent.models import (
     GraphState,
     Message,
 )
-from app.agent.nodes import _compute_missing_info
+from app.agent.nodes import INTERNAL_LLM_TAG, _compute_missing_info
 from app.config import Settings, get_settings
 
 logger = logging.getLogger(__name__)
@@ -106,6 +106,10 @@ class ConversationManager:
         - seuls les noeuds dans ``_USER_FACING_NODES`` voient leurs tokens
           relayes vers le chat (la proposition d'architecture, par exemple,
           vit dans le panneau de droite uniquement) ;
+        - les appels LLM internes portant ``INTERNAL_LLM_TAG`` (extraction
+          fallback, classification) sont exclus meme s'ils s'executent dans
+          un noeud user-facing — un noeud peut faire plusieurs appels LLM
+          et seul le premier est destine au chat ;
         - le bloc ``<requirements>...</requirements>`` est strippe a la volee
           via un buffer pour que le JSON interne ne fuite jamais dans l'UI,
           meme si la balise est coupee entre deux chunks.
@@ -133,6 +137,11 @@ class ConversationManager:
 
                 node = event.get("metadata", {}).get("langgraph_node")
                 if node not in _USER_FACING_NODES:
+                    continue
+
+                # Appels LLM internes (extraction fallback, classification) :
+                # meme noeud que l'appel conversationnel, mais jamais pour le chat.
+                if INTERNAL_LLM_TAG in (event.get("tags") or []):
                     continue
 
                 chunk = event["data"]["chunk"]

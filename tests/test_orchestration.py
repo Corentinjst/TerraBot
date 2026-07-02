@@ -233,6 +233,63 @@ class TestNodes:
 
         assert CloudProvider.AWS in result["requirements"].providers
 
+    @patch("app.agent.nodes._get_llm")
+    async def test_extraction_fallback_is_tagged_internal(
+        self, mock_get_llm: MagicMock
+    ) -> None:
+        """L'appel LLM du fallback extraction porte INTERNAL_LLM_TAG.
+
+        Sans ce tag, ses tokens seraient streames vers le chat par
+        stream_message (meme noeud que l'appel conversationnel) et le JSON
+        d'EXTRACTION_PROMPT fuiterait dans l'UI.
+        """
+        from app.agent.nodes import INTERNAL_LLM_TAG, gather_requirements
+
+        mock_llm = AsyncMock()
+        mock_llm.ainvoke = AsyncMock(
+            side_effect=[
+                _mock_llm_response("Sur quel provider ?"),  # pas de bloc
+                _mock_llm_response(
+                    '{"providers": [], "regions": [], "budget_usd_month": null, '
+                    '"services_needed": ["database"], "availability": null, '
+                    '"extra_constraints": []}'
+                ),
+            ]
+        )
+        mock_get_llm.return_value = mock_llm
+
+        state = _make_state(
+            messages=[HumanMessage(content="Une base pour mon help center")]
+        )
+        await gather_requirements(state)
+
+        # 1er appel = conversationnel (sans tag), 2e = extraction (taguee)
+        assert mock_llm.ainvoke.call_count == 2
+        first_call = mock_llm.ainvoke.call_args_list[0]
+        second_call = mock_llm.ainvoke.call_args_list[1]
+        assert "config" not in first_call.kwargs
+        assert INTERNAL_LLM_TAG in second_call.kwargs["config"]["tags"]
+
+    @patch("app.agent.nodes._get_llm")
+    async def test_confirmation_classifier_is_tagged_internal(
+        self, mock_get_llm: MagicMock
+    ) -> None:
+        """L'appel de classification d'await_confirmation porte INTERNAL_LLM_TAG."""
+        from app.agent.nodes import INTERNAL_LLM_TAG, await_confirmation
+
+        mock_llm = AsyncMock()
+        mock_llm.ainvoke = AsyncMock(return_value=_mock_llm_response("confirm"))
+        mock_get_llm.return_value = mock_llm
+
+        state = _make_state(
+            messages=[HumanMessage(content="Oui, parfait, on part la-dessus")]
+        )
+        result = await await_confirmation(state)
+
+        assert result["architecture_confirmed"] is True
+        call = mock_llm.ainvoke.call_args
+        assert INTERNAL_LLM_TAG in call.kwargs["config"]["tags"]
+
     @patch("app.infracost.get_infracost_client")
     async def test_fetch_pricing_calls_infracost(
         self, mock_get_client: MagicMock

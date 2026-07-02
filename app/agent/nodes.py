@@ -98,6 +98,13 @@ _APOLOGY_MESSAGE = (
     "Pouvez-vous reformuler votre demande ?"
 )
 
+# Tag attache aux appels LLM internes (extraction fallback, classification).
+# Le streaming vers l'UI (conversation.stream_message) exclut les chunks
+# portant ce tag : sans lui, les tokens du second appel LLM d'un noeud
+# user-facing (ex: le JSON d'EXTRACTION_PROMPT dans gather_requirements)
+# fuiteraient dans le chat, car le filtre par noeud ne les distingue pas.
+INTERNAL_LLM_TAG = "terrabot-internal-llm"
+
 
 def _get_llm() -> ChatAnthropic:
     """Retourne une instance ChatAnthropic configuree depuis les settings."""
@@ -217,7 +224,12 @@ async def gather_requirements(state: GraphState) -> dict[str, Any]:
                 extraction_messages = [
                     SystemMessage(content=EXTRACTION_PROMPT)
                 ] + history_for_extraction
-                extraction_response = await llm.ainvoke(extraction_messages)
+                # Tag interne : ces tokens ne doivent jamais etre streames
+                # vers le chat (cf. conversation.stream_message).
+                extraction_response = await llm.ainvoke(
+                    extraction_messages,
+                    config={"tags": [INTERNAL_LLM_TAG]},
+                )
                 raw_extraction = (
                     extraction_response.content
                     if isinstance(extraction_response.content, str)
@@ -496,10 +508,13 @@ async def await_confirmation(state: GraphState) -> dict[str, Any]:
     )
 
     try:
-        response = await llm.ainvoke([
-            SystemMessage(content="Tu es un assistant de classification. Reponds par un seul mot."),
-            HumanMessage(content=prompt),
-        ])
+        response = await llm.ainvoke(
+            [
+                SystemMessage(content="Tu es un assistant de classification. Reponds par un seul mot."),
+                HumanMessage(content=prompt),
+            ],
+            config={"tags": [INTERNAL_LLM_TAG]},
+        )
         decision = response.content.strip().lower() if isinstance(response.content, str) else "modify"
     except Exception:
         logger.warning("Echec de la detection de confirmation, defaut : modify")
